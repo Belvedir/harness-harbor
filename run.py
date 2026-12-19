@@ -25,9 +25,15 @@ Platform contract (Belvedir benchmarks docs):
        HARBOR_ENV            Harbor environment backend (default modal — the
                              Belvedir sandbox has no Docker daemon; `docker`
                              for local runs)
-       HARBOR_N_TASKS        cap on tasks (default 5; blank/0 = the whole
-                             suite — the 1h sandbox cap fits ~5 Terminal-Bench
-                             tasks at concurrency 4)
+       HARBOR_N_TASKS        cap on tasks. A hub suite defaults to 5 (the 1h
+                             sandbox cap fits ~5 Terminal-Bench tasks at
+                             concurrency 4) and 0 = the whole suite; an
+                             exported Belvedir environment runs whole unless
+                             a number is given
+       BELVEDIR_RUN_DEADLINE_SEC  seconds this driver may run before it stops
+                             Harbor and reports the tasks that finished
+                             (default 3000: the Belvedir sandbox is killed at
+                             1h, and a killed run reports nothing)
        HARBOR_TASK_NAMES     comma-separated task names/globs to include
        HARBOR_CONCURRENCY    concurrent trials (default 4)
        HARBOR_MODEL          raw Harbor/LiteLLM model id override (skips the
@@ -53,6 +59,7 @@ import json
 import os
 import re
 import shutil
+import signal
 import stat
 import subprocess
 import sys
@@ -68,6 +75,20 @@ DEFAULT_ENV = "modal"
 # concurrency 4 on Modal (Sept 3 live run: 5 tasks = 41 min), and the Belvedir
 # sandbox caps a run at 1h — ten would not fit.
 DEFAULT_N_TASKS = 5
+# The Belvedir sandbox is killed an hour after it starts, and a killed run
+# reports nothing at all. Stop Harbor before that and report the tasks that
+# did finish, saying the run was cut short.
+DEFAULT_DEADLINE_SEC = 50 * 60
+STARTED_AT = time.time()
+# What a model call says when the run's spend-capped key (or the account
+# behind it) has no money left. Trials that died of this were never really
+# attempted, so they are left out of the score rather than counted as 0.
+BUDGET_ERROR_RE = re.compile(
+    r"key limit exceeded|insufficient credits|requires more credits|payment required|\b402\b",
+    re.IGNORECASE,
+)
+# What Harbor records for a trial it was told to stop.
+INTERRUPTED_EXCEPTIONS = frozenset({"CancelledError", "KeyboardInterrupt"})
 # Harbor exceptions that are the AGENT failing the task, not the
 # infrastructure failing the run: they score 0 and count as attempted, so
 # they never trip the scoreless threshold below.
@@ -248,8 +269,12 @@ def fetch_bundle(url: str) -> dict:
 def aggregate(job_dir: Path) -> dict:
     """Fold Harbor's per-trial result.json files into the Belvedir shape.
     An errored trial scores 0 and is counted; the caller decides whether the
-    error rate invalidates the score."""
+    error rate invalidates the score. A trial that was interrupted, or that
+    died because the model budget ran out, was not attempted: it is counted
+    in `not_run` and left out of the score."""
     trials = []
+    not_run = 0
+    out_of_budget = 0
     for trial_result in sorted(job_dir.glob("*/result.json")):
         try:
             r = json.loads(trial_result.read_text())
@@ -263,6 +288,16 @@ def aggregate(job_dir: Path) -> dict:
         timed_out = isinstance(exc, dict) and exc.get("exception_type") in TASK_FAILURE_EXCEPTIONS
         if timed_out:
             exc = None
+        if isinstance(exc, dict):
+            if exc.get("exception_type") in INTERRUPTED_EXCEPTIONS:
+                not_run += 1
+                continue
+            if BUDGET_ERROR_RE.search(
+                f"{exc.get('exception_type', '')} {exc.get('exception_message', '')}"
+            ):
+                not_run += 1
+                out_of_budget += 1
+                continue
         reward = rewards.get("reward")
         if not isinstance(reward, (int, float)):
             # Multi-metric verifiers: take the mean of numeric metrics.
@@ -300,6 +335,8 @@ def aggregate(job_dir: Path) -> dict:
         # when the containers ran on its managed Modal workspace.
         "timed_out": sum(1 for t in trials if t.get("timed_out")),
         "container_sec": round(sum(t["elapsed_sec"] or 0.0 for t in trials), 1),
+        "not_run": not_run,
+        "out_of_budget": out_of_budget,
         "tasks": trials,
     }
 
@@ -382,7 +419,8 @@ def main() -> None:
             )
         except ValueError as e:
             fail(str(e))
-    n_tasks_raw = env("HARBOR_N_TASKS", str(DEFAULT_N_TASKS))
+    # A hub suite is sampled; a task set the platform exported runs whole.
+    n_tasks_raw = env("HARBOR_N_TASKS", "0" if dataset_path else str(DEFAULT_N_TASKS))
     try:
         n_tasks = int(n_tasks_raw) if n_tasks_raw else 0
     except ValueError:
@@ -412,16 +450,54 @@ def main() -> None:
     run_env = {**os.environ, **model_env}
     run_env["PYTHONPATH"] = here + (os.pathsep + run_env["PYTHONPATH"] if run_env.get("PYTHONPATH") else "")
     started = time.time()
-    proc = subprocess.run(cmd, env=run_env)
+    try:
+        deadline_sec = float(env("BELVEDIR_RUN_DEADLINE_SEC", str(DEFAULT_DEADLINE_SEC)))
+    except ValueError:
+        deadline_sec = DEFAULT_DEADLINE_SEC
+    budget_sec = max(30.0, deadline_sec - (started - STARTED_AT))
+    stopped_early = None
+    proc = subprocess.Popen(cmd, env=run_env)
+    try:
+        proc.wait(timeout=budget_sec)
+    except subprocess.TimeoutExpired:
+        stopped_early = "time"
+        log(f"time limit reached after {budget_sec:.0f}s: stopping Harbor and reporting the tasks that finished")
+        proc.send_signal(signal.SIGINT)
+        try:
+            proc.wait(timeout=60)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait()
     elapsed = time.time() - started
-    if proc.returncode != 0:
+    if proc.returncode != 0 and not stopped_early:
         log(f"harbor run exited {proc.returncode} after {elapsed:.0f}s")
     jobs = sorted((p for p in JOBS_DIR.glob("*") if p.is_dir()), key=lambda p: p.stat().st_mtime)
     if not jobs:
         fail("harbor produced no job directory — see the log above")
     results = aggregate(jobs[-1])
+    if results["out_of_budget"] and not stopped_early:
+        stopped_early = "budget"
     if results["total"] == 0:
+        if stopped_early == "time":
+            fail("the run reached its time limit before any task finished; run fewer tasks or a faster model")
+        if stopped_early == "budget":
+            fail("the model budget ran out before any task finished; run fewer tasks or a cheaper model")
         fail("harbor ran no trials (dataset empty after filters, or every task failed validation)")
+    # Harbor's own agents call the model themselves, so nothing traced them:
+    # send what each trial recorded. The Belvedir agent traces through the SDK.
+    traced = {"sessions": 0, "spans": 0}
+    if agent_arg(agent) != BELVEDIR_AGENT_IMPORT:
+        from trajectory_traces import upload_job_traces
+
+        traced = upload_job_traces(
+            jobs[-1],
+            base_url=env("BELVEDIR_BASE_URL") or env("FRACTAL_BASE_URL"),
+            api_key=env("BELVEDIR_API_KEY") or env("FRACTAL_API_KEY"),
+            run_id=env("BELVEDIR_RUN_ID") or env("FRACTAL_RUN_ID"),
+            log=log,
+        )
+        if traced["sessions"]:
+            log(f"sent {traced['sessions']} task traces ({traced['spans']} spans) to Belvedir")
     if results["error_rate"] > MAX_ERROR_RATE:
         fail(
             f"{results['errored']}/{results['total']} trials errored — the score would measure the "
@@ -436,16 +512,23 @@ def main() -> None:
         "attempts_per_task": cfg["attempts"],
         "elapsed_sec": round(elapsed),
         "harbor_version": harbor_version(),
+        **({"stopped_early": stopped_early} if stopped_early else {}),
+        **({"traced_sessions": traced["sessions"]} if traced["sessions"] else {}),
     }
+    out.pop("out_of_budget", None)
     text = json.dumps(out, indent=2)
     if len(text.encode()) > RESULTS_SOFT_CAP_BYTES:
         out.pop("tasks", None)
         text = json.dumps(out, indent=2)
         log("per-task detail dropped from results.json (size cap)")
     RESULTS_PATH.write_text(text)
+    cut = {
+        "time": "; stopped at the time limit, so the tasks still running or waiting were not scored",
+        "budget": "; the model budget ran out, so the tasks it cut off were not scored",
+    }.get(stopped_early or "", "")
     log(
         f"done: score {out['score']:.3f} ({out['passed']}/{out['total']} passed, "
-        f"{out['timed_out']} timed out, {out['errored']} errored) in {elapsed:.0f}s"
+        f"{out['timed_out']} timed out, {out['errored']} errored) in {elapsed:.0f}s{cut}"
     )
 
 

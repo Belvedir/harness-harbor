@@ -92,6 +92,63 @@ with tempfile.TemporaryDirectory() as d:
         check("path escape refused", False)
     except RuntimeError:
         check("path escape refused", True)
+# trials that were never really attempted
+with tempfile.TemporaryDirectory() as d:
+    job = Path(d)
+    def trial2(name, reward=None, exc=None):
+        (job / name).mkdir()
+        (job / name / "result.json").write_text(json.dumps({"task_name": name, "trial_name": name,
+            "verifier_result": {"rewards": {"reward": reward} if reward is not None else {}}, "exception_info": exc}))
+    trial2("a__1", reward=1.0)
+    trial2("b__2", reward=0.0)
+    trial2("c__3", exc={"exception_type": "CancelledError", "exception_message": ""})
+    trial2("d__4", exc={"exception_type": "APIError", "exception_message": "OpenrouterException - Key limit exceeded"})
+    trial2("e__5", exc={"exception_type": "BadRequestError", "exception_message": "This request requires more credits, or fewer max_tokens"})
+    agg = run.aggregate(job)
+    check("interrupted and out-of-budget trials are not scored", agg["total"] == 2 and agg["score"] == 0.5 and agg["errored"] == 0, str({k: agg[k] for k in ("total", "score", "errored")}))
+    check("they are counted as not run", agg["not_run"] == 3 and agg["out_of_budget"] == 2, str((agg["not_run"], agg["out_of_budget"])))
+
+# trajectories → traces
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+import trajectory_traces as tt
+with tempfile.TemporaryDirectory() as d:
+    trial_dir = Path(d) / "task-001__abc"
+    (trial_dir / "agent").mkdir(parents=True)
+    (trial_dir / "agent" / "trajectory.json").write_text(json.dumps({
+        "schema_version": "ATIF-v1.7",
+        "agent": {"name": "terminus-2", "version": "2.0.0", "model_name": "openrouter/x/y"},
+        "steps": [
+            {"step_id": 1, "source": "user", "timestamp": "2026-12-19T02:43:43+00:00", "message": "Do the task."},
+            {"step_id": 2, "source": "agent", "timestamp": "2026-12-19T02:43:45+00:00", "model_name": "x/y", "message": "Plan: write it.",
+             "tool_calls": [{"tool_call_id": "c1", "function_name": "bash_command", "arguments": {"keystrokes": "echo hi\n"}},
+                            {"tool_call_id": "c2", "function_name": "mark_task_complete", "arguments": {}}],
+             "observation": {"results": [{"source_call_id": "c1", "content": "hi"}]},
+             "metrics": {"prompt_tokens": 800, "completion_tokens": 100}},
+            {"step_id": 3, "source": "agent", "timestamp": "2026-12-19T02:43:47+00:00", "message": [{"type": "text", "text": "Done."}]},
+        ],
+    }))
+    spans = tt.trial_spans(trial_dir, "harbor-run-task-001__abc", {"trial": "task-001__abc", "reward": 1.0})
+    def attrs(span):
+        return {a["key"]: list(a["value"].values())[0] for a in span["attributes"]}
+    llm = [s for s in spans if s["name"] == "chat completion"]
+    tools = [s for s in spans if s["name"].endswith(".tool")]
+    check("one LLM span per model reply, one tool span per tool call", len(llm) == 2 and len(tools) == 2, str([s["name"] for s in spans]))
+    a = attrs(llm[0])
+    check("first reply sees the task and carries its tool calls", a["gen_ai.prompt.0.content"] == "Do the task." and "bash_command(" in a["gen_ai.completion.0.content"] and a["gen_ai.usage.input_tokens"] == 800.0)
+    check("session and model", a["traceloop.association.properties.session_id"] == "harbor-run-task-001__abc" and a["gen_ai.request.model"] == "x/y")
+    b = attrs(llm[1])
+    check("later reply sees the earlier reply and the tool output", b["gen_ai.prompt.1.role"] == "assistant" and b["gen_ai.prompt.2.content"] == "hi" and b["gen_ai.completion.0.content"] == "Done.")
+    t = attrs(tools[0])
+    check("tool span carries input and output under its LLM span", t["traceloop.span.kind"] == "tool" and t["traceloop.entity.name"] == "bash_command" and t["traceloop.entity.output"] == "hi" and tools[0]["parentSpanId"] == llm[0]["spanId"])
+    check("call spans one trace", len({s["traceId"] for s in spans}) == 1 and len({s["spanId"] for s in spans}) == len(spans))
+    check("no trajectory → no spans", tt.trial_spans(Path(d) / "missing", "s") == [])
+    big = "x" * 50_000
+    check("long text is clipped", len(tt._clip(big, tt.MAX_MESSAGE_CHARS)) < 9_000)
+    many = [{"traceId": "t", "spanId": str(i), "attributes": [tt._attr("k", "y" * 200_000)]} for i in range(40)]
+    check("batches stay under the byte cap", all(len(tt._body(b)) <= tt.MAX_BODY_BYTES for b in tt._batches(many)) and sum(len(b) for b in tt._batches(many)) == 40)
+    sent = tt.upload_job_traces(Path(d), base_url="", api_key="", run_id="r")
+    check("no endpoint → nothing sent, no error", sent == {"sessions": 0, "spans": 0})
+
 check("elapsed parsing", run._elapsed_sec("2026-09-02T20:05:58.100000+00:00", "2026-09-02T20:07:03.600000+00:00") == 65.5 and run._elapsed_sec(None, "x") is None)
 
 if failures:

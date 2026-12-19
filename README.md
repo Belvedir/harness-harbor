@@ -17,11 +17,12 @@ Benchmarks page. It also runs anywhere with Docker (`HARBOR_ENV=docker`).
 | `HARBOR_DATASET` | hub dataset `org/name[@version]` — the catalog preset fills it. Alternatively the platform sets `BELVEDIR_HARBOR_BUNDLE_URL`, an exported Belvedir environment the driver materializes and runs with `harbor run -p` |
 | `HARBOR_AGENT` | Harbor agent scaffold, default `terminus-2` (`claude-code`, `codex`, `openhands`, … also work); `belvedir` = the Belvedir external agent (one model call per task via the `MODEL_*` contract, traced into the project) |
 | `HARBOR_ENV` | Harbor backend, default `modal`; `docker` for local runs |
-| `HARBOR_N_TASKS` | task cap, default 5 (blank/0 = whole suite). The Belvedir sandbox caps a run at 1h; Terminal-Bench 2.1 with terminus-2 ran ~8 min/task at concurrency 4 on Modal |
+| `HARBOR_N_TASKS` | task cap. A hub suite defaults to 5 (`0` = the whole suite); an exported Belvedir environment runs whole unless a number is given. The Belvedir sandbox caps a run at 1h; Terminal-Bench 2.1 with terminus-2 ran ~8 min/task at concurrency 4 on Modal |
 | `HARBOR_TASK_NAMES` | comma-separated task names or globs to include |
 | `HARBOR_CONCURRENCY` | concurrent trials, default 4 |
 | `HARBOR_MODEL` | raw Harbor/LiteLLM model id, bypassing the `MODEL_*` mapping |
 | `BELVEDIR_TASK_ATTEMPTS` | attempts per task |
+| `BELVEDIR_RUN_DEADLINE_SEC` | seconds the driver may run before it stops Harbor and reports the tasks that finished, default 3000. The Belvedir sandbox is killed at 1h, and a killed run reports nothing |
 | `MODAL_TOKEN_ID`, `MODAL_TOKEN_SECRET` | with `HARBOR_ENV=modal`: the Modal account hosting the per-task containers. Bring your own — Belvedir never puts platform credentials in a sandbox |
 
 Output: `results.json` with `score` (mean reward over trials, errored trials
@@ -30,6 +31,23 @@ container wall time — what the platform meters for managed Modal), per-task
 rewards and errors, the dataset/agent/model, and Harbor's version. When more than 30% of trials error
 the driver exits scoreless rather than report a number that measures the
 infrastructure.
+
+A run that is cut short still reports. When the time limit is reached the
+driver stops Harbor and scores the tasks that finished (`stopped_early:
+"time"`). A trial that dies because the model key has no budget left is left
+out of the score instead of counted as 0 (`stopped_early: "budget"`). Both
+count such trials in `not_run`; a run with no finished task fails with the
+reason.
+
+## Traces
+
+The Belvedir agent traces its own model call. Harbor's built-in agents call
+the model themselves, so after the run the driver reads each trial's
+`agent/trajectory.json` (Harbor's ATIF format) and sends it to Belvedir as one
+session per trial: an LLM span per model reply and a tool span per tool call
+(`trajectory_traces.py`). It needs `BELVEDIR_API_KEY` and `BELVEDIR_BASE_URL`,
+which the platform sets; without them nothing is sent. `traced_sessions` in
+the results says how many trials were sent.
 
 ## Model mapping
 
