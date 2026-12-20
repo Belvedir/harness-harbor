@@ -40,6 +40,20 @@ out of the score instead of counted as 0 (`stopped_early: "budget"`). Both
 count such trials in `not_run`; a run with no finished task fails with the
 reason.
 
+## Agents and suites on OpenRouter
+
+Each agent is handed the key the way it reads one: `openrouter/...` where
+Harbor supports it, the OpenAI-compatible API for OpenClaw, Codex, Goose, Aider
+and Qwen Code, and the Anthropic API for Claude Code. All of those passed
+Harbor's hello-world task. τ³-bench plays its customer, and grades some
+answers, with a model of its own (`gpt-5.2`): on OpenRouter it uses the run's
+key, so that usage counts toward the run.
+
+As of Dec 20 2026 `sierra-research/tau3-bench` still scores every task 0: its
+images clone the newest tau2-bench, whose evaluator no longer accepts the
+suite's April call (`missing ... 'communicate_scoring'`). The conversations
+run; the grader does not.
+
 ## Sail
 
 With `HARBOR_ENV=sail` each trial runs in its own Sailbox through Sail's

@@ -150,9 +150,15 @@ def infer_vendor(model: str) -> str | None:
 
 
 # Harbor agents with no native OpenRouter provider (they raise "Unsupported
-# provider 'openrouter'"). For these, OpenRouter is reached as the OpenAI-
-# compatible `openai` provider with an explicit base URL instead.
-NO_OPENROUTER_PROVIDER = frozenset({"openclaw"})
+# provider 'openrouter'", find no credentials, or crash on the model name).
+# OpenRouter speaks both vendors' APIs, so these reach it as the `openai`
+# provider with an explicit base URL, or as Anthropic's API.
+NO_OPENROUTER_PROVIDER = frozenset(
+    {"openclaw", "codex", "goose", "aider", "qwen-coder"}
+)
+ANTHROPIC_API_AGENTS = frozenset({"claude-code"})
+# Anthropic clients append /v1/messages themselves.
+OPENROUTER_ANTHROPIC_BASE = "https://openrouter.ai/api"
 
 
 def model_args(
@@ -180,6 +186,12 @@ def model_args(
                     f"OpenRouter ids are vendor/model; can't infer the vendor for {bare!r}"
                 )
             bare = f"{vendor}/{bare}"
+        if agent in ANTHROPIC_API_AGENTS:
+            return f"anthropic/{bare}", {
+                "ANTHROPIC_API_KEY": key,
+                "ANTHROPIC_AUTH_TOKEN": key,
+                "ANTHROPIC_BASE_URL": OPENROUTER_ANTHROPIC_BASE,
+            }
         if agent in NO_OPENROUTER_PROVIDER:
             # OpenRouter is OpenAI-compatible: the agent's `openai` provider
             # pointed at OpenRouter's base, model id kept as vendor/model.
@@ -206,6 +218,31 @@ def model_args(
         f"MODEL_API_BASE is not set and can't be inferred from {model!r}; "
         "set it to an OpenAI-compatible base URL (or use OpenRouter)"
     )
+
+
+# Suites whose own machinery calls a model: tau3-bench plays the customer with
+# one and grades some answers with one. They read OpenAI's env names and
+# refuse to start without them.
+SUITE_MODEL_DATASETS = frozenset({"sierra-research/tau3-bench"})
+SUITE_MODEL = "gpt-5.2"
+
+
+def suite_model_env(dataset: str, base: str, key: str) -> dict[str, str]:
+    """Env for a suite that needs a model of its own, paid for by the run's
+    key. Empty for every other suite, and for a key that can't reach one."""
+    if dataset.split("@", 1)[0] not in SUITE_MODEL_DATASETS or not key:
+        return {}
+    if "openrouter.ai" in base or (not base and key.startswith("sk-or-")):
+        # LiteLLM strips the first `openai/`; OpenRouter needs the second.
+        model = f"openai/openai/{SUITE_MODEL}"
+        return {
+            "OPENAI_API_KEY": key,
+            "OPENAI_BASE_URL": base or OPENROUTER_BASE,
+            "OPENAI_API_BASE": base or OPENROUTER_BASE,
+            "TAU2_USER_MODEL": model,
+            "TAU2_NL_ASSERTIONS_MODEL": model,
+        }
+    return {}
 
 
 # --- command (pure) ------------------------------------------------------------
@@ -493,7 +530,11 @@ def main() -> None:
     # The vendored belvedir_harbor package (this repo's dir) must be importable
     # by Harbor's interpreter for `-a belvedir_harbor.agent:BelvedirAgent`.
     here = str(Path(__file__).resolve().parent)
-    run_env = {**os.environ, **model_env}
+    run_env = {
+        **os.environ,
+        **suite_model_env(dataset, env("MODEL_API_BASE"), env("MODEL_API_KEY")),
+        **model_env,
+    }
     run_env["PYTHONPATH"] = here + (os.pathsep + run_env["PYTHONPATH"] if run_env.get("PYTHONPATH") else "")
     started = time.time()
     budget_sec = max(30.0, deadline_sec - (started - STARTED_AT))
