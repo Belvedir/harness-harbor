@@ -23,8 +23,8 @@ Platform contract (Belvedir benchmarks docs):
                              (belvedir_harbor.agent:BelvedirAgent — one model
                              call per task, MODEL_* contract, traced)
        HARBOR_ENV            Harbor environment backend (default modal — the
-                             Belvedir sandbox has no Docker daemon; `docker`
-                             for local runs)
+                             Belvedir sandbox has no Docker daemon; `sail`
+                             for Sail sandboxes; `docker` for local runs)
        HARBOR_N_TASKS        cap on tasks. A hub suite defaults to 5 (the 1h
                              sandbox cap fits ~5 Terminal-Bench tasks at
                              concurrency 4) and 0 = the whole suite; an
@@ -35,10 +35,14 @@ Platform contract (Belvedir benchmarks docs):
                              (default 3000: the Belvedir sandbox is killed at
                              1h, and a killed run reports nothing)
        HARBOR_TASK_NAMES     comma-separated task names/globs to include
-       HARBOR_CONCURRENCY    concurrent trials (default 4)
+       HARBOR_CONCURRENCY    concurrent trials (default 4; 16 on Sail, where
+                             a trial's sandbox is ready in about a second)
        HARBOR_MODEL          raw Harbor/LiteLLM model id override (skips the
                              MODEL_* mapping — for providers we don't infer)
        BELVEDIR_TASK_ATTEMPTS attempts per task (Harbor -k)
+       SAIL_API_KEY          when HARBOR_ENV=sail: the Sail account that hosts
+                             the per-task sandboxes (one Sailbox per trial,
+                             through Sail's Harbor integration)
        MODAL_TOKEN_ID/SECRET  when HARBOR_ENV=modal: the Modal account that
                              hosts the per-task containers (bring your own —
                              platform credentials never enter a sandbox)
@@ -94,6 +98,24 @@ INTERRUPTED_EXCEPTIONS = frozenset({"CancelledError", "KeyboardInterrupt"})
 # they never trip the scoreless threshold below.
 TASK_FAILURE_EXCEPTIONS = frozenset({"AgentTimeoutError"})
 DEFAULT_CONCURRENCY = 4
+# Sail (HARBOR_ENV=sail): each trial runs in its own Sailbox through Sail's
+# Harbor integration, which Harbor loads by import path.
+SAIL_ENV_IMPORT = "sail.harbor:SailboxEnvironment"
+SAIL_DEFAULT_CONCURRENCY = 16
+SAIL_APP = "belvedir-harbor"
+# Failures of the sandbox service, not of the task: a refused upload or
+# create, a lost connection, a lost host. Seen live Dec 19 2026: one of five
+# simultaneous image uploads got "HTTP 503 Service Unavailable" and that trial
+# ended before any sandbox existed. Sail's own guidance for a 503 is to wait
+# and try again, so Harbor retries these; a retried attempt's directory is
+# removed, and only the last attempt is scored.
+SAIL_RETRY_EXCEPTIONS = (
+    "ApiError",
+    "TransportError",
+    "SailboxCreationError",
+    "SailboxHostLostError",
+)
+SAIL_MAX_RETRIES = 2
 JOBS_DIR = Path("jobs")
 RESULTS_PATH = Path("results.json")
 RESULTS_SOFT_CAP_BYTES = 200 * 1024
@@ -201,7 +223,7 @@ def build_command(cfg: dict) -> list[str]:
     cmd = [
         "harbor", "run",
         *(["-p", str(cfg["dataset_path"])] if cfg.get("dataset_path") else ["-d", cfg["dataset"]]),
-        "-e", cfg["env"],
+        "-e", SAIL_ENV_IMPORT if cfg["env"] == "sail" else cfg["env"],
         "-a", agent_arg(cfg["agent"]),
         "-m", cfg["model"],
         "-n", str(cfg["concurrency"]),
@@ -214,6 +236,15 @@ def build_command(cfg: dict) -> list[str]:
         cmd += ["-i", name]
     if cfg.get("attempts", 1) > 1:
         cmd += ["-k", str(cfg["attempts"])]
+    if cfg["env"] == "sail":
+        cmd += ["--ek", f"app_name={cfg.get('sail_app') or SAIL_APP}"]
+        # Sail ends each Sailbox this long after it is created, whatever
+        # happens to this process: nothing is left running if the run dies.
+        if cfg.get("sandbox_lifetime_sec"):
+            cmd += ["--ek", f"max_lifetime_seconds={int(cfg['sandbox_lifetime_sec'])}"]
+        cmd += ["-r", str(SAIL_MAX_RETRIES)]
+        for name in SAIL_RETRY_EXCEPTIONS:
+            cmd += ["--retry-include", name]
     return cmd
 
 
@@ -406,6 +437,11 @@ def main() -> None:
             "HARBOR_ENV=modal needs MODAL_TOKEN_ID and MODAL_TOKEN_SECRET (the Modal account that "
             "hosts the per-task containers); set them on the harness, or HARBOR_ENV=docker for a local run"
         )
+    if harbor_env == "sail" and not env("SAIL_API_KEY"):
+        fail(
+            "HARBOR_ENV=sail needs SAIL_API_KEY (the Sail account that hosts the per-task "
+            "sandboxes); set it on the harness, or HARBOR_ENV=docker for a local run"
+        )
     agent = env("HARBOR_AGENT", DEFAULT_AGENT)
     if agent_arg(agent) == BELVEDIR_AGENT_IMPORT:
         # The Belvedir agent reads MODEL/MODEL_API_BASE/MODEL_API_KEY itself.
@@ -425,13 +461,23 @@ def main() -> None:
         n_tasks = int(n_tasks_raw) if n_tasks_raw else 0
     except ValueError:
         fail(f"HARBOR_N_TASKS must be an integer, got {n_tasks_raw!r}")
+    try:
+        deadline_sec = float(env("BELVEDIR_RUN_DEADLINE_SEC", str(DEFAULT_DEADLINE_SEC)))
+    except ValueError:
+        deadline_sec = DEFAULT_DEADLINE_SEC
     cfg = {
+        # Past this driver's own stop time, with room to shut down.
+        "sandbox_lifetime_sec": deadline_sec + 600,
         "dataset": dataset,
         "dataset_path": dataset_path,
         "env": harbor_env,
         "agent": agent,
         "model": model_id,
-        "concurrency": int(env("HARBOR_CONCURRENCY", str(DEFAULT_CONCURRENCY)) or DEFAULT_CONCURRENCY),
+        "concurrency": int(
+            env("HARBOR_CONCURRENCY")
+            or (SAIL_DEFAULT_CONCURRENCY if harbor_env == "sail" else DEFAULT_CONCURRENCY)
+        ),
+        "sail_app": env("SAIL_APP"),
         "n_tasks": n_tasks if n_tasks > 0 else None,
         "task_names": [s.strip() for s in env("HARBOR_TASK_NAMES").split(",") if s.strip()],
         "attempts": max(1, int(env("BELVEDIR_TASK_ATTEMPTS", "1") or 1)),
@@ -450,10 +496,6 @@ def main() -> None:
     run_env = {**os.environ, **model_env}
     run_env["PYTHONPATH"] = here + (os.pathsep + run_env["PYTHONPATH"] if run_env.get("PYTHONPATH") else "")
     started = time.time()
-    try:
-        deadline_sec = float(env("BELVEDIR_RUN_DEADLINE_SEC", str(DEFAULT_DEADLINE_SEC)))
-    except ValueError:
-        deadline_sec = DEFAULT_DEADLINE_SEC
     budget_sec = max(30.0, deadline_sec - (started - STARTED_AT))
     stopped_early = None
     proc = subprocess.Popen(cmd, env=run_env)

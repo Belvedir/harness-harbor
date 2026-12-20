@@ -2,6 +2,10 @@
 # daemon, so suites run on Harbor's Modal backend). Pin the minor: the task
 # schema and CLI flags this driver relies on are Harbor 0.22's.
 harbor[modal]>=0.22,<0.23
+# Sail's SDK, which carries its Harbor integration (HARBOR_ENV=sail runs each
+# trial in its own Sailbox via sail.harbor:SailboxEnvironment). Needs Python
+# 3.12+, which the Belvedir sandbox image has.
+sail>=0.26,<0.27
 # The Belvedir external agent (HARBOR_AGENT=belvedir — the Harbor runner) is
 # VENDORED in ./belvedir_harbor (mirror of the platform repo's harbor/ package,
 # synced by scripts/sync-harness-harbor.sh there — the platform repo is private,

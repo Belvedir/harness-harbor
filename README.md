@@ -16,14 +16,15 @@ Benchmarks page. It also runs anywhere with Docker (`HARBOR_ENV=docker`).
 | `MODEL`, `MODEL_API_BASE`, `MODEL_API_KEY` | the model under test (Belvedir's standard harness contract; OpenRouter base by default) |
 | `HARBOR_DATASET` | hub dataset `org/name[@version]` — the catalog preset fills it. Alternatively the platform sets `BELVEDIR_HARBOR_BUNDLE_URL`, an exported Belvedir environment the driver materializes and runs with `harbor run -p` |
 | `HARBOR_AGENT` | Harbor agent scaffold, default `terminus-2` (`claude-code`, `codex`, `openhands`, … also work); `belvedir` = the Belvedir external agent (one model call per task via the `MODEL_*` contract, traced into the project) |
-| `HARBOR_ENV` | Harbor backend, default `modal`; `docker` for local runs |
+| `HARBOR_ENV` | Harbor backend, default `modal`; `sail` for Sail sandboxes; `docker` for local runs |
 | `HARBOR_N_TASKS` | task cap. A hub suite defaults to 5 (`0` = the whole suite); an exported Belvedir environment runs whole unless a number is given. The Belvedir sandbox caps a run at 1h; Terminal-Bench 2.1 with terminus-2 ran ~8 min/task at concurrency 4 on Modal |
 | `HARBOR_TASK_NAMES` | comma-separated task names or globs to include |
-| `HARBOR_CONCURRENCY` | concurrent trials, default 4 |
+| `HARBOR_CONCURRENCY` | concurrent trials, default 4 (16 on Sail) |
 | `HARBOR_MODEL` | raw Harbor/LiteLLM model id, bypassing the `MODEL_*` mapping |
 | `BELVEDIR_TASK_ATTEMPTS` | attempts per task |
 | `BELVEDIR_RUN_DEADLINE_SEC` | seconds the driver may run before it stops Harbor and reports the tasks that finished, default 3000. The Belvedir sandbox is killed at 1h, and a killed run reports nothing |
 | `MODAL_TOKEN_ID`, `MODAL_TOKEN_SECRET` | with `HARBOR_ENV=modal`: the Modal account hosting the per-task containers. Bring your own — Belvedir never puts platform credentials in a sandbox |
+| `SAIL_API_KEY` | with `HARBOR_ENV=sail`: the Sail account hosting the per-task sandboxes. `SAIL_APP` names the Sail app they are created in (default `belvedir-harbor`) |
 
 Output: `results.json` with `score` (mean reward over trials, errored trials
 count as 0; an `AgentTimeoutError` is a failed attempt, scored 0 and counted in `timed_out`, not an error), `total`, `passed`, `errored`, `container_sec` (summed per-task
@@ -38,6 +39,18 @@ driver stops Harbor and scores the tasks that finished (`stopped_early:
 out of the score instead of counted as 0 (`stopped_early: "budget"`). Both
 count such trials in `not_run`; a run with no finished task fails with the
 reason.
+
+## Sail
+
+With `HARBOR_ENV=sail` each trial runs in its own Sailbox through Sail's
+Harbor integration (`sail.harbor:SailboxEnvironment`, from the `sail`
+package). A task's Dockerfile is built once per Sail organization and cached,
+so later runs start a sandbox in about a second. Each Sailbox is given a
+maximum lifetime a little past the driver's own stop time, so nothing is left
+running if the run dies. Failures of the sandbox service itself (a refused
+upload or create, a lost connection or host) are retried up to twice; a task
+failing is not. Sail has no GPUs, and task images must be Debian or Ubuntu
+based.
 
 ## Traces
 

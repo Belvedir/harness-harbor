@@ -53,6 +53,17 @@ check("command shape", cmd == ["harbor", "run", "-d", "terminal-bench/terminal-b
 cmd = run.build_command({"dataset": "d", "env": "docker", "agent": "oracle", "model": "m", "concurrency": 1, "jobs_dir": Path("j"), "n_tasks": None, "task_names": [], "attempts": 1})
 check("no optional flags when unset", "-l" not in cmd and "-i" not in cmd and "-k" not in cmd)
 
+# Sail backend
+base_cfg = {"dataset": "d", "env": "sail", "agent": "terminus-2", "model": "m", "concurrency": 16, "jobs_dir": Path("j"), "n_tasks": 5, "task_names": [], "attempts": 1, "sandbox_lifetime_sec": 3600.0}
+cmd = run.build_command(base_cfg)
+check("sail runs through Sail's Harbor integration", cmd[cmd.index("-e") + 1] == run.SAIL_ENV_IMPORT, str(cmd))
+check("sail sandboxes get an app and a lifetime", "app_name=" + run.SAIL_APP in cmd and "max_lifetime_seconds=3600" in cmd, str(cmd))
+check("sail retries service failures only", cmd[cmd.index("-r") + 1] == str(run.SAIL_MAX_RETRIES) and [cmd[i + 1] for i, a in enumerate(cmd) if a == "--retry-include"] == list(run.SAIL_RETRY_EXCEPTIONS) and "AgentTimeoutError" not in cmd, str(cmd))
+cmd = run.build_command({**base_cfg, "sail_app": "evals"})
+check("SAIL_APP names the app", "app_name=evals" in cmd)
+cmd = run.build_command({**base_cfg, "env": "modal"})
+check("modal runs are unchanged", cmd[cmd.index("-e") + 1] == "modal" and "--ek" not in cmd and "-r" not in cmd, str(cmd))
+
 # aggregation
 with tempfile.TemporaryDirectory() as d:
     job = Path(d)
