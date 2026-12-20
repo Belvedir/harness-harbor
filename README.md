@@ -49,10 +49,16 @@ Harbor's hello-world task. τ³-bench plays its customer, and grades some
 answers, with a model of its own (`gpt-5.2`): on OpenRouter it uses the run's
 key, so that usage counts toward the run.
 
-As of Dec 20 2026 `sierra-research/tau3-bench` still scores every task 0: its
-images clone the newest tau2-bench, whose evaluator no longer accepts the
-suite's April call (`missing ... 'communicate_scoring'`). The conversations
-run; the grader does not.
+The suite's task images clone the newest tau2-bench, whose 2.0.0 (Oct 2026)
+changed the call the suite's April grader makes; every task then scored 0 with
+no error. The driver downloads the tasks it will run and pins that clone to
+the code of the week the suite was published (`PINNED_SUITES` in `run.py`).
+Its tools are an MCP server, so run it with an agent that speaks MCP, such as
+`codex`.
+
+`scaffolds.py` adds agents Harbor has no support for: Prime Agent, a minimal
+Mastra agent (one model with a shell), and Hermes with its install check
+repaired. They run on OpenRouter models only.
 
 ## Sail
 

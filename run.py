@@ -245,7 +245,68 @@ def suite_model_env(dataset: str, base: str, key: str) -> dict[str, str]:
     return {}
 
 
+# --- pinned suites --------------------------------------------------------------
+
+# tau3-bench's task images clone the NEWEST tau2-bench. The suite was published
+# on Apr 25 2026; tau2-bench 2.0.0 (Oct 2026) changed the call its grader
+# makes, and since then every task scored 0 whatever the agent did. These tasks
+# are downloaded first and their images told to use the code of that week.
+TAU2_COMMIT = "3b005ddbdb4127c60cf2100e894807b6f6786a7a"
+TAU2_CLONE = 'git clone --depth=1 "${TAU2_BENCH_REPO}" "${TAU2_BENCH_ROOT}"'
+TAU2_PINNED = (
+    'git clone "${TAU2_BENCH_REPO}" "${TAU2_BENCH_ROOT}" '
+    f'&& git -C "${{TAU2_BENCH_ROOT}}" checkout -q {TAU2_COMMIT}'
+)
+
+
+def pin_tau2(task_dir: Path) -> int:
+    """Pin every tau2-bench clone in one downloaded task. Returns how many."""
+    pinned = 0
+    for dockerfile in task_dir.glob("environment/**/Dockerfile"):
+        text = dockerfile.read_text(encoding="utf-8")
+        if TAU2_CLONE in text:
+            dockerfile.write_text(text.replace(TAU2_CLONE, TAU2_PINNED), encoding="utf-8")
+            pinned += 1
+    return pinned
+
+
+PINNED_SUITES = {"sierra-research/tau3-bench": pin_tau2}
+
+
+def fetch_pinned_suite(
+    harbor: str, dataset: str, out: Path, n_tasks: int | None, names: list[str], pin
+) -> int:
+    """Download the tasks this run will use and pin each one, so they can run
+    with `harbor run -p`. Picks them as Harbor does: by name, then the first
+    n. Returns the count."""
+    import asyncio
+    from fnmatch import fnmatch
+
+    from harbor.registry.client.package import PackageDatasetClient
+
+    ids = asyncio.run(PackageDatasetClient().get_dataset_metadata(dataset)).task_ids
+    if names:
+        ids = [t for t in ids if any(fnmatch(f"{t.org}/{t.name}", n) or fnmatch(t.name, n) for n in names)]
+    ids = ids[:n_tasks] if n_tasks else ids
+    if out.exists():
+        shutil.rmtree(out)
+    for task in ids:
+        ref = f"{task.org}/{task.name}" + (f"@{task.ref}" if task.ref else "")
+        subprocess.run([harbor, "task", "download", ref, "-o", str(out)], check=True, stdout=subprocess.DEVNULL)
+        if not pin(out / task.name):
+            raise RuntimeError(f"{task.name}: nothing to pin; the suite's images have changed")
+    return len(ids)
+
+
 # --- command (pure) ------------------------------------------------------------
+
+
+# Agents Harbor has no support for, which this repo installs (scaffolds.py).
+OWN_SCAFFOLDS = {
+    "prime-agent": "scaffolds:PrimeAgent",
+    "mastra": "scaffolds:MastraAgent",
+    "hermes": "scaffolds:HermesAgent",
+}
 
 
 def agent_arg(agent: str) -> str:
@@ -253,7 +314,7 @@ def agent_arg(agent: str) -> str:
     anything else is one of Harbor's built-in agent names."""
     if agent in ("belvedir", "belvedir-agent", BELVEDIR_AGENT_IMPORT):
         return BELVEDIR_AGENT_IMPORT
-    return agent
+    return OWN_SCAFFOLDS.get(agent, agent)
 
 
 def build_command(cfg: dict) -> list[str]:
@@ -520,6 +581,15 @@ def main() -> None:
         "attempts": max(1, int(env("BELVEDIR_TASK_ATTEMPTS", "1") or 1)),
         "jobs_dir": JOBS_DIR,
     }
+    pin = None if dataset_path else PINNED_SUITES.get(dataset.split("@", 1)[0])
+    if pin:
+        try:
+            count = fetch_pinned_suite(harbor, dataset, DATASET_DIR, cfg["n_tasks"], cfg["task_names"], pin)
+        except (OSError, RuntimeError, subprocess.SubprocessError) as e:
+            fail(f"could not prepare {dataset}: {e}")
+        log(f"downloaded and pinned {count} tasks of {dataset}")
+        # Already chosen; Harbor runs what is in the folder.
+        cfg = {**cfg, "dataset_path": DATASET_DIR, "n_tasks": None, "task_names": []}
     cmd = build_command(cfg)
     cmd[0] = harbor
     scope = "all tasks" if not cfg["n_tasks"] else f"up to {cfg['n_tasks']} tasks"

@@ -39,6 +39,16 @@ check("claude-code reaches OpenRouter over Anthropic's API", m == "anthropic/ant
 e = run.suite_model_env("sierra-research/tau3-bench@1", "https://openrouter.ai/api/v1", "sk-or-x")
 check("tau3-bench gets a model for its customer", e["OPENAI_API_KEY"] == "sk-or-x" and e["TAU2_USER_MODEL"] == "openai/openai/gpt-5.2")
 check("no other suite gets one", run.suite_model_env("gaia/gaia", "https://openrouter.ai/api/v1", "sk-or-x") == {})
+check("our own scaffolds are found by name", run.agent_arg("mastra") == "scaffolds:MastraAgent" and run.agent_arg("hermes") == "scaffolds:HermesAgent" and run.agent_arg("codex") == "codex")
+import tempfile as _tmp
+from pathlib import Path as _P
+with _tmp.TemporaryDirectory() as _d:
+    for _sub in ("environment", "environment/runtime-server"):
+        (_P(_d) / _sub).mkdir(parents=True, exist_ok=True)
+        (_P(_d) / _sub / "Dockerfile").write_text(f"FROM x\nRUN apt-get install git \\\n    && {run.TAU2_CLONE} \\\n    && pip install y\n")
+    check("tau2-bench is pinned in every image of a task", run.pin_tau2(_P(_d)) == 2 and all(
+        f"checkout -q {run.TAU2_COMMIT}" in f.read_text() and "--depth=1" not in f.read_text() for f in _P(_d).rglob("Dockerfile")))
+    check("a task with nothing to pin says so", run.pin_tau2(_P(_d)) == 0)
 m, e = run.model_args("claude-sonnet-4-5", "", "ak")
 check("no base, claude → anthropic", m == "anthropic/claude-sonnet-4-5" and e == {"ANTHROPIC_API_KEY": "ak"})
 m, e = run.model_args("gpt-5", "", "ok")
